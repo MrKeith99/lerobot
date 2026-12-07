@@ -48,23 +48,19 @@ TICK_RANGE: dict[str, tuple[int, int]] = {
     "xl330-m288": (
         -1_048_575,
         1_048_575,
-    ),  # the head runs in mode 5 (current-based position), which is multi-turn
+    ),  # wide on purpose: the head's own range comes from its calibration and position limits
     "scs0009": (0, 1023),
 }
 TICKS_PER_TURN = 4096
 
-# Mode 5 (the erasers' setting): multi-turn, EEPROM position limits not applied; Goal_Current (RAM, 1 mA/unit) caps
-# the push so a stop is only pressed gently. Current_Limit is never written.
-HEAD_OPERATING_MODE = 5
-HEAD_GOAL_CURRENT = 75  # starts both joints from standstill (40 did not); 2026-11-10 sweeps
-# Hard stops minus 30 ticks, worst case over yaw, in raw ticks. 2026-11-24 midday (the pitch horn slipped ~45 deg
-# during the first slow episode; head_range_find.py --calibrate --pitch-front -2151): yaw stops 2448..3546 (front =
-# midpoint 2997), pitch front raw -2151 (level camera frame), stops front -715..+649 worst case. Both horns slip
-# (pitch front 0, -973, -1662 on 2026-11-17, -2151 on 2026-11-24; yaw 2759 -> 2948 -> 2997): re-run the calibration
-# if the head is refused at start or the front looks off, and check the front (yaw too) with a camera frame.
-HEAD_BOX_TICKS: dict[str, tuple[int, int]] = {"kHeadYaw": (2478, 3516), "kHeadPitch": (-2836, -1532)}
-# Within this many ticks outside the box (pitch rests on its down stop at ~700) a joint still gets torque.
-HEAD_BOX_TOLERANCE = 250  # covers the head resting on its down stop with torque off (pitch ~813, 2026-11-10)
+# Position control (mode 3), set up in the servos' EEPROM after the horn fix (2026-11-24): Homing_Offset -512 / +512
+# puts the front at the centre tick 2048, Min/Max_Position_Limit 1536..2560 (+-45 deg) lie inside the mechanical
+# stops. The relay never writes these: it checks them at start and keeps a mismatching joint without torque.
+HEAD_OPERATING_MODE = 3
+HEAD_FRONT_TICKS = 2048
+HEAD_BOX_TICKS: dict[str, tuple[int, int]] = {"kHeadYaw": (1536, 2560), "kHeadPitch": (1536, 2560)}
+# Within this many ticks outside the box a joint still gets torque (and is moved into the box).
+HEAD_BOX_TOLERANCE = 250  # covers the head resting on its down stop with torque off (pitch 2714, 2026-11-24)
 
 DEFAULT_HEAD_PORT = "/dev/ttyCH341USB0"
 DEFAULT_HAND_PORT = "/dev/ttyACM0"
@@ -147,7 +143,6 @@ class HeadHandDevice:
         hand_force: HandForceLimiter | None = None,
         temp_every: int = 25,
         head_box: Mapping[str, tuple[int, int]] | None = None,
-        head_goal_current: int = HEAD_GOAL_CURRENT,
         hand_block_read: bool = True,
     ) -> None:
         if head_port is None and hand_port is None:
@@ -184,9 +179,10 @@ class HeadHandDevice:
         self._hand_torque_off: set[str] = set()
         self._torque_on = False
         self._head_box = dict(HEAD_BOX_TICKS if head_box is None else head_box)
-        self.head_goal_current = head_goal_current
         self.head_limits: dict[str, tuple[int, int]] = {}
         self.head_faults: dict[str, str] = {}
+        # Servo settings that differ from HEAD_OPERATING_MODE / the box (found at configure): no torque until fixed.
+        self.head_config_faults: dict[str, str] = {}
         # The turn count restarts in 0..4095 at power-up (pitch looking up reads 3096..4095, not -1000..-1).
         self.head_turns: dict[str, int] = {}
 
@@ -214,10 +210,22 @@ class HeadHandDevice:
                 # Torque stays off (`torque_disabled()` would re-enable it at a stale goal); no EEPROM writes on
                 # the shared head, so no configure_motors() for it.
                 self.head_bus.disable_torque()
-                for name in HEAD_MOTORS:
-                    self.head_bus.write("Operating_Mode", name, HEAD_OPERATING_MODE, normalize=False)
-                    self.head_bus.write("Goal_Current", name, self.head_goal_current, normalize=False)
                 self.head_limits = {name: box for name, box in self._head_box.items() if name in HEAD_MOTORS}
+                self.head_config_faults = {}
+                for name, (low, high) in self.head_limits.items():
+                    found = {
+                        key: int(self.head_bus.read(key, name, normalize=False, num_retry=2))
+                        for key in ("Operating_Mode", "Min_Position_Limit", "Max_Position_Limit")
+                    }
+                    want = {
+                        "Operating_Mode": HEAD_OPERATING_MODE,
+                        "Min_Position_Limit": low,
+                        "Max_Position_Limit": high,
+                    }
+                    if found != want:
+                        message = f"{name} servo settings {found} differ from {want}: torque stays off"
+                        logger.error(message)
+                        self.head_config_faults[name] = message
                 self.head_turns = dict.fromkeys(self.head_limits, 0)
             if self.hand_bus is not None:
                 self.hand_bus.configure_motors()
@@ -234,14 +242,18 @@ class HeadHandDevice:
         return raw + self.head_turns[name]
 
     def _check_head_range(self) -> dict[str, int]:
-        """Raw present ticks of the head motors within tolerance of their box; the others go to `head_faults`."""
+        """Hold goals (present ticks, clamped into the box) of the head motors within tolerance of their box; the
+        others go to `head_faults`, and motors with a config fault are left out."""
         present = self.head_bus.sync_read("Present_Position", normalize=False)
         allowed: dict[str, int] = {}
         for name, (low, high) in self.head_limits.items():
+            if name in self.head_config_faults:
+                continue
             raw = int(present[name])
             tick = self._unwrap_head(name, raw)
             if low - HEAD_BOX_TOLERANCE <= tick <= high + HEAD_BOX_TOLERANCE:
-                allowed[name] = raw
+                # Hold where it is, moved into the box: the servo ignores a goal outside its position limits.
+                allowed[name] = min(high, max(low, raw))
                 self.head_faults.pop(name, None)
                 continue
             message = (
@@ -256,7 +268,7 @@ class HeadHandDevice:
     @property
     def fault(self) -> str | None:
         """Why some head motors are held without torque, or None."""
-        return "; ".join(self.head_faults.values()) or None
+        return "; ".join([*self.head_config_faults.values(), *self.head_faults.values()]) or None
 
     def set_torque(self, enabled: bool) -> None:
         with self._lock:
@@ -268,6 +280,8 @@ class HeadHandDevice:
                         # hold where it is: a stale goal from before the torque-off would jump
                         bus.sync_write("Goal_Position", allowed, normalize=False)
                         bus.enable_torque(list(allowed))
+                        # torque-on resets the goal to the present position, which may lie outside the box
+                        bus.sync_write("Goal_Position", allowed, normalize=False)
                 elif enabled and bus is self.hand_bus and self._hand_torque_off:
                     allowed = [name for name in HAND_MOTORS if name not in self._hand_torque_off]
                     if allowed:

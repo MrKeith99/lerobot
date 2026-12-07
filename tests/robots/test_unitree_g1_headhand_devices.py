@@ -17,7 +17,7 @@
 """Tests for `headhand_devices`: tick/rad conversion and `HeadHandDevice` bus wiring. No hardware."""
 
 import logging
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -153,8 +153,8 @@ def test_read_ticks_uses_sync_read_on_head_and_read_on_hands(device, head_bus_mo
     head_bus_mock.sync_read.assert_called_once_with("Present_Position", normalize=False)
     assert hand_bus_mock.read.call_count == 16
     assert hand_bus_mock.sync_read.call_count == 0
-    for call in hand_bus_mock.read.call_args_list:
-        assert call.kwargs["normalize"] is False
+    for read_call in hand_bus_mock.read.call_args_list:
+        assert read_call.kwargs["normalize"] is False
     assert len(ticks) == 18
 
 
@@ -369,69 +369,81 @@ def test_hand_disconnect_with_torque_off_uses_the_safe_path(hand_bus_mock):
     hand_bus_mock.disconnect.assert_called_once_with(disable_torque=False)
 
 
-# Head in mode 5 (multi-turn, Goal_Current cap) with a software box in mode-5 ticks (lab G1, 2026-11-10: yaw
-# 1734..2831, pitch -523..648 with 0 = facing front). The turn count restarts in 0..4095 at power-up.
-LAB_BOX = {"kHeadYaw": (1734, 2831), "kHeadPitch": (-523, 648)}
+# Head in position mode (3) with the lab's EEPROM setup (2026-11-24): front 2048, Min/Max_Position_Limit 1536..2560.
+LAB_BOX = {"kHeadYaw": (1536, 2560), "kHeadPitch": (1536, 2560)}
 
 
-def _configured_head(present: dict[str, int]):
+def _servo_settings(mode=3, low=1536, high=2560):
+    return {"Operating_Mode": mode, "Min_Position_Limit": low, "Max_Position_Limit": high}
+
+
+def _configured_head(present: dict[str, int], settings: dict[str, dict] | None = None):
     bus = _bus_factory({})
     bus.sync_read.side_effect = lambda *a, **kw: dict(present)
+    regs = {name: _servo_settings() for name in HEAD_MOTORS} | (settings or {})
+    bus.read.side_effect = lambda key, name, **kw: regs[name][key]
     dev = d.HeadHandDevice("/dev/head", None, head_bus_cls=lambda **kw: bus, head_box=LAB_BOX)
     dev.connect()
     dev.configure()
     return dev, bus
 
 
-def test_configure_sets_mode_5_and_goal_current_never_the_current_limit():
-    dev, bus = _configured_head({"kHeadYaw": 2282, "kHeadPitch": 600})
-    writes = {(c.args[0], c.args[1], c.args[2]) for c in bus.write.call_args_list}
-    for name in HEAD_MOTORS:
-        assert ("Operating_Mode", name, 5) in writes
-        assert ("Goal_Current", name, d.HEAD_GOAL_CURRENT) in writes
-    assert not any(c.args[0] == "Current_Limit" for c in bus.write.call_args_list)
+def test_default_box_is_the_position_limits_around_the_front():
+    assert d.HEAD_OPERATING_MODE == 3
+    for low, high in d.HEAD_BOX_TICKS.values():
+        assert (low, high) == (d.HEAD_FRONT_TICKS - 512, d.HEAD_FRONT_TICKS + 512)
+
+
+def test_configure_only_reads_the_servo_settings():
+    dev, bus = _configured_head({"kHeadYaw": 2048, "kHeadPitch": 2048})
+    bus.write.assert_not_called()
     assert dev.head_limits == LAB_BOX
+    assert dev.fault is None
     # torque stays off after configure (only set_torque powers the head), and no EEPROM setup on the shared head
     bus.disable_torque.assert_called_once_with()
     bus.enable_torque.assert_not_called()
     bus.configure_motors.assert_not_called()
 
 
-def test_head_inside_box_holds_its_position_then_gets_torque():
-    dev, bus = _configured_head({"kHeadYaw": 2282, "kHeadPitch": 600})
+@pytest.mark.parametrize(
+    "settings", [_servo_settings(mode=5), _servo_settings(low=1000), _servo_settings(high=3000)]
+)
+def test_head_with_other_servo_settings_keeps_torque_off(settings, caplog):
+    with caplog.at_level(logging.ERROR):
+        dev, bus = _configured_head({"kHeadYaw": 2048, "kHeadPitch": 2048}, {"kHeadPitch": settings})
+    assert "kHeadPitch servo settings" in dev.fault and "kHeadPitch servo settings" in caplog.text
     dev.set_torque(True)
-    bus.sync_write.assert_called_once_with(
-        "Goal_Position", {"kHeadYaw": 2282, "kHeadPitch": 600}, normalize=False
+    bus.enable_torque.assert_called_once_with(["kHeadYaw"])
+    bus.write.assert_not_called()
+
+
+def test_head_inside_box_holds_its_position_then_gets_torque():
+    dev, bus = _configured_head({"kHeadYaw": 2100, "kHeadPitch": 1900})
+    dev.set_torque(True)
+    bus.sync_write.assert_called_with(
+        "Goal_Position", {"kHeadYaw": 2100, "kHeadPitch": 1900}, normalize=False
     )
     assert set(bus.enable_torque.call_args.args[0]) == {"kHeadYaw", "kHeadPitch"}
     assert dev.fault is None
 
 
-def test_pitch_resting_on_its_down_stop_gets_torque_and_is_clamped_into_the_box():
-    dev, bus = _configured_head({"kHeadYaw": 2282, "kHeadPitch": 720})  # 72 past the box: within tolerance
+def test_pitch_resting_on_its_down_stop_gets_torque_with_its_goal_moved_into_the_box():
+    dev, bus = _configured_head({"kHeadYaw": 2047, "kHeadPitch": 2714})  # 154 past the box: within tolerance
     dev.set_torque(True)
+    # The servo ignores a goal outside its position limits, so the hold goal is the box edge, written again after
+    # the torque-on (which resets the goal to the present position).
+    hold = {"kHeadYaw": 2047, "kHeadPitch": 2560}
+    assert [c.args for c in bus.sync_write.call_args_list] == [("Goal_Position", hold)] * 2
+    assert bus.method_calls.index(call.enable_torque(["kHeadYaw", "kHeadPitch"])) < len(bus.method_calls) - 1
+    assert bus.method_calls[-1] == call.sync_write("Goal_Position", hold, normalize=False)
     assert set(bus.enable_torque.call_args.args[0]) == {"kHeadYaw", "kHeadPitch"}
     bus.sync_write.reset_mock()
-    dev.write_ticks({"kHeadPitch": 900})
-    bus.sync_write.assert_called_once_with("Goal_Position", {"kHeadPitch": 648}, normalize=False)
-
-
-def test_pitch_looking_up_at_power_up_is_unwrapped_by_one_turn():
-    dev, bus = _configured_head({"kHeadYaw": 2282, "kHeadPitch": 3800})  # = -296 (looking up)
-    assert dev.read_ticks()["kHeadPitch"] == -296
-    dev.set_torque(True)
-    bus.sync_write.assert_called_once_with(
-        "Goal_Position", {"kHeadYaw": 2282, "kHeadPitch": 3800}, normalize=False
-    )
-    bus.sync_write.reset_mock()
-    dev.write_ticks({"kHeadPitch": -400, "kHeadYaw": 9999})
-    bus.sync_write.assert_called_once_with(
-        "Goal_Position", {"kHeadPitch": -400 + 4096, "kHeadYaw": 2831}, normalize=False
-    )
+    dev.write_ticks({"kHeadPitch": 2900})
+    bus.sync_write.assert_called_once_with("Goal_Position", {"kHeadPitch": 2560}, normalize=False)
 
 
 def test_head_far_outside_its_box_keeps_torque_off_and_ignores_goals(caplog):
-    present = {"kHeadYaw": 1200, "kHeadPitch": 600}  # yaw 534 ticks right of the box
+    present = {"kHeadYaw": 1200, "kHeadPitch": 2048}  # yaw 336 ticks right of the box
     dev, bus = _configured_head(present)
     with caplog.at_level(logging.ERROR):
         dev.set_torque(True)
@@ -440,8 +452,8 @@ def test_head_far_outside_its_box_keeps_torque_off_and_ignores_goals(caplog):
     assert "kHeadYaw reads 1200" in caplog.text
 
     bus.sync_write.reset_mock()
-    dev.write_ticks({"kHeadYaw": 2000, "kHeadPitch": 100})
-    bus.sync_write.assert_called_once_with("Goal_Position", {"kHeadPitch": 100}, normalize=False)
+    dev.write_ticks({"kHeadYaw": 2000, "kHeadPitch": 2100})
+    bus.sync_write.assert_called_once_with("Goal_Position", {"kHeadPitch": 2100}, normalize=False)
 
     present["kHeadYaw"] = 2000  # turned back by hand
     bus.enable_torque.reset_mock()

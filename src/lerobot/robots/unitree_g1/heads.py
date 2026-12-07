@@ -22,6 +22,8 @@ Pure stdlib: no hardware/SDK/bus imports here.
 
 from __future__ import annotations
 
+import math
+
 HEAD_MOUNTS: tuple[str, ...] = ("fixed", "pan_tilt")
 HEAD_SENSORS: tuple[str, ...] = ("d435i", "d455")
 
@@ -31,9 +33,10 @@ HEAD_MOTORS: dict[str, tuple[int, str]] = {
     "kHeadPitch": (2, "xl330-m288"),
 }
 HEAD_KEYS: tuple[str, ...] = tuple(f"{name}.q" for name in HEAD_MOTORS)
-# The real head's software box (headhand_devices.HEAD_BOX_TICKS) in rad; the sim's pan_tilt.xml uses the same ranges.
+# The real head's position limits (+-512 ticks around the front, headhand_devices.HEAD_BOX_TICKS) in rad; the sim's
+# pan_tilt.xml uses the same ranges.
 HEAD_LIMITS_RAD: dict[str, tuple[float, float]] = {
-    "kHeadYaw": (-0.84, 0.84),
-    "kHeadPitch": (-0.8, 0.99),
+    "kHeadYaw": (-math.pi / 4, math.pi / 4),
+    "kHeadPitch": (-math.pi / 4, math.pi / 4),
 }
 DEFAULT_HEAD_Q: tuple[float, float] = (0.0, 0.0)
