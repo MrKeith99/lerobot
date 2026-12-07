@@ -449,10 +449,13 @@ def headhand_process(device_kwargs, handshake, server_kwargs, shutdown, release,
         ready.set()
         server.run(shutdown)
     finally:
+        # Torque off first: closing the ZMQ server can block, and the relay terminates this process after 3 s.
+        with contextlib.suppress(Exception):
+            device.set_torque(False)
         if server is not None:
             server.stop()
         with contextlib.suppress(Exception):
-            device.disconnect()
+            device.disconnect(disable_torque=True)
 
 
 def start_headhand_process(device_kwargs, handshake, server_kwargs, timeout_s: float = 20.0):
@@ -575,6 +578,8 @@ def main() -> None:
     )
     add_hand_force_args(parser)
     args = parser.parse_args()
+    # `docker stop` sends SIGTERM: take the same shutdown path as Ctrl-C (arms handed back, head/hand torque off).
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     estop_mask = remote_key_mask(args.estop_keys)
     if args.camera and args.camera_type == "intelrealsense" and not args.camera_serial:
         parser.error("--camera-serial is required with --camera-type intelrealsense")
@@ -785,14 +790,15 @@ def main() -> None:
                 time.sleep(0.01)
             print("robot left in damping")
         shutdown_event.set()
-        ctx.term()  # terminates blocking zmq.recv() calls
-        t_state.join(timeout=2.0)
         if headhand is not None:
+            # Before ctx.term(), which can block until `docker stop` kills everything: head/hand torque off first.
             proc, headhand_shutdown, _ = headhand
             headhand_shutdown.set()
             proc.join(timeout=3.0)
             if proc.is_alive():
                 proc.terminate()
+        ctx.term()  # terminates blocking zmq.recv() calls
+        t_state.join(timeout=2.0)
         if camera_proc is not None:
             camera_proc.terminate()
             camera_proc.join(timeout=3.0)
